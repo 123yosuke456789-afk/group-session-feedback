@@ -8,19 +8,22 @@ export async function POST(
   try {
     const { id } = await params;
     const body = await request.json();
-    const { x, y, text, author } = body ?? {};
+    const { snapshotId, x, y, text, author } = body ?? {};
     if (
+      typeof snapshotId !== "string" ||
+      !snapshotId ||
       typeof x !== "number" ||
       typeof y !== "number" ||
       typeof text !== "string" ||
       !text.trim()
     ) {
       return NextResponse.json(
-        { error: "x, y, text は必須です（author は任意）" },
+        { error: "snapshotId, x, y, text は必須です（author は任意）" },
         { status: 400 }
       );
     }
     const comment = await addComment(id, {
+      snapshotId,
       x,
       y,
       text: text.trim(),

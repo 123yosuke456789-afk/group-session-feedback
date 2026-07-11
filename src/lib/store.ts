@@ -1,12 +1,29 @@
-// セッション・コメントの保存
+// セッション・コメント・スナップショットの保存
 // 本番（Vercel）: Upstash Redis を使用
 // 開発（ローカル）: Redis 環境変数がなければメモリに保存
+//
+// キー構成（同時書き込みでコメントが消えないよう、追記できるデータ型を使う）:
+//   session:{id}                    メタ情報（URL・タイトル・作成/削除日時）
+//   session:{id}:comments           コメントのリスト（RPUSH で追記のみ）
+//   session:{id}:snapshots          スナップショット一覧（ハッシュ: snapshotId -> JSON）
+//   session:{id}:snapimg:{snapId}   スナップショット画像（data URL 文字列）
+
+export const SESSION_TTL_DAYS = 7;
+const TTL_MS = SESSION_TTL_DAYS * 24 * 60 * 60 * 1000;
 
 export type Comment = {
   id: string;
-  x: number; // 0-100 のパーセント
+  snapshotId: string; // どのスナップショットに打たれたピンか
+  x: number; // スナップショット画像に対する 0-100 のパーセント
   y: number;
   text: string;
+  author: string;
+  createdAt: string;
+};
+
+export type Snapshot = {
+  id: string;
+  title: string;
   author: string;
   createdAt: string;
 };
@@ -15,9 +32,13 @@ export type Session = {
   id: string;
   url: string;
   title: string;
-  comments: Comment[];
   createdAt: string;
+  expiresAt: string;
+  snapshots: Snapshot[];
+  comments: Comment[];
 };
+
+type SessionMeta = Omit<Session, "snapshots" | "comments">;
 
 function generateId(): string {
   return Math.random().toString(36).slice(2, 10);
@@ -33,71 +54,213 @@ const REDIS_TOKEN =
 const isRedisConfigured = Boolean(REDIS_URL && REDIS_TOKEN);
 
 // ローカル開発用メモリストア（再起動で消えるが開発用途には十分）
-const memoryStore = new Map<string, Session>();
+// dev サーバー（Turbopack）では API ルートとページでモジュールが別インスタンスになるため、
+// globalThis に載せて全体で共有する
+type MemoryStore = {
+  meta: Map<string, SessionMeta>;
+  comments: Map<string, Comment[]>;
+  snapshots: Map<string, Snapshot[]>;
+  images: Map<string, string>; // `${sessionId}:${snapshotId}` -> data URL
+};
+const globalStore = globalThis as unknown as { __feedbackMemory?: MemoryStore };
+const memory: MemoryStore = (globalStore.__feedbackMemory ??= {
+  meta: new Map(),
+  comments: new Map(),
+  snapshots: new Map(),
+  images: new Map(),
+});
 
-async function getRedisClient() {
+async function getRedis() {
   const { Redis } = await import("@upstash/redis");
   return new Redis({ url: REDIS_URL!, token: REDIS_TOKEN! });
 }
 
-async function redisGet(key: string): Promise<Session | null> {
-  const redis = await getRedisClient();
-  const data = await redis.get(key);
-  if (!data) return null;
-  if (typeof data === "string") return JSON.parse(data) as Session;
-  return data as Session;
+const metaKey = (id: string) => `session:${id}`;
+const commentsKey = (id: string) => `session:${id}:comments`;
+const snapshotsKey = (id: string) => `session:${id}:snapshots`;
+const imageKey = (id: string, snapshotId: string) =>
+  `session:${id}:snapimg:${snapshotId}`;
+
+// Upstash クライアントは JSON を自動で復元するが、文字列のまま返ることもあるため両対応
+function asObject<T>(value: unknown): T | null {
+  if (value == null) return null;
+  if (typeof value === "string") {
+    try {
+      return JSON.parse(value) as T;
+    } catch {
+      return null;
+    }
+  }
+  return value as T;
 }
 
-async function redisSet(key: string, value: Session): Promise<void> {
-  const redis = await getRedisClient();
-  // 90日で自動削除
-  await redis.set(key, JSON.stringify(value), { ex: 60 * 60 * 24 * 90 });
+function expiryUnixSeconds(meta: SessionMeta): number {
+  return Math.ceil(new Date(meta.expiresAt).getTime() / 1000);
+}
+
+async function getMeta(id: string): Promise<SessionMeta | null> {
+  if (isRedisConfigured) {
+    const redis = await getRedis();
+    return asObject<SessionMeta>(await redis.get(metaKey(id)));
+  }
+  return memory.meta.get(id) ?? null;
 }
 
 export async function createSession(
   url: string,
   title?: string
 ): Promise<Session> {
-  const id = generateId();
-  const session: Session = {
-    id,
+  const now = new Date();
+  const meta: SessionMeta = {
+    id: generateId(),
     url: url.startsWith("http") ? url : `https://${url}`,
     title: title || "フィードバックセッション",
-    comments: [],
-    createdAt: new Date().toISOString(),
+    createdAt: now.toISOString(),
+    expiresAt: new Date(now.getTime() + TTL_MS).toISOString(),
   };
   if (isRedisConfigured) {
-    await redisSet(`session:${id}`, session);
+    const redis = await getRedis();
+    await redis.set(metaKey(meta.id), JSON.stringify(meta));
+    await redis.expireat(metaKey(meta.id), expiryUnixSeconds(meta));
   } else {
-    memoryStore.set(id, session);
+    memory.meta.set(meta.id, meta);
   }
-  return session;
+  return { ...meta, snapshots: [], comments: [] };
 }
 
 export async function getSession(id: string): Promise<Session | undefined> {
+  const meta = await getMeta(id);
+  if (!meta) return undefined;
+
+  let snapshots: Snapshot[];
+  let comments: Comment[];
   if (isRedisConfigured) {
-    const data = await redisGet(`session:${id}`);
-    return data ?? undefined;
+    const redis = await getRedis();
+    const [rawSnapshots, rawComments] = await Promise.all([
+      redis.hgetall(snapshotsKey(id)),
+      redis.lrange(commentsKey(id), 0, -1),
+    ]);
+    snapshots = Object.values(rawSnapshots ?? {})
+      .map((v) => asObject<Snapshot>(v))
+      .filter((v): v is Snapshot => v !== null);
+    comments = (rawComments ?? [])
+      .map((v) => asObject<Comment>(v))
+      .filter((v): v is Comment => v !== null);
+  } else {
+    snapshots = [...(memory.snapshots.get(id) ?? [])];
+    comments = [...(memory.comments.get(id) ?? [])];
   }
-  return memoryStore.get(id);
+  snapshots.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  comments.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  return { ...meta, snapshots, comments };
+}
+
+export async function deleteSession(id: string): Promise<boolean> {
+  const meta = await getMeta(id);
+  if (!meta) return false;
+  if (isRedisConfigured) {
+    const redis = await getRedis();
+    const rawSnapshots = await redis.hgetall(snapshotsKey(id));
+    const snapshotIds = Object.keys(rawSnapshots ?? {});
+    await redis.del(
+      metaKey(id),
+      commentsKey(id),
+      snapshotsKey(id),
+      ...snapshotIds.map((sid) => imageKey(id, sid))
+    );
+  } else {
+    memory.meta.delete(id);
+    memory.comments.delete(id);
+    for (const s of memory.snapshots.get(id) ?? []) {
+      memory.images.delete(`${id}:${s.id}`);
+    }
+    memory.snapshots.delete(id);
+  }
+  return true;
 }
 
 export async function addComment(
   sessionId: string,
-  comment: Omit<Comment, "id" | "createdAt">
+  input: Omit<Comment, "id" | "createdAt">
 ): Promise<Comment | null> {
-  const session = await getSession(sessionId);
-  if (!session) return null;
-  const newComment: Comment = {
-    ...comment,
+  const meta = await getMeta(sessionId);
+  if (!meta) return null;
+  const comment: Comment = {
+    ...input,
     id: generateId(),
     createdAt: new Date().toISOString(),
   };
-  session.comments.push(newComment);
   if (isRedisConfigured) {
-    await redisSet(`session:${sessionId}`, session);
+    const redis = await getRedis();
+    // リストへの追記なので、複数人が同時に送信してもコメントが失われない
+    await redis.rpush(commentsKey(sessionId), JSON.stringify(comment));
+    await redis.expireat(commentsKey(sessionId), expiryUnixSeconds(meta));
   } else {
-    memoryStore.set(sessionId, session);
+    const list = memory.comments.get(sessionId) ?? [];
+    list.push(comment);
+    memory.comments.set(sessionId, list);
   }
-  return newComment;
+  return comment;
+}
+
+export async function addSnapshot(
+  sessionId: string,
+  input: { title: string; author: string },
+  imageDataUrl: string
+): Promise<Snapshot | null> {
+  const meta = await getMeta(sessionId);
+  if (!meta) return null;
+  const snapshot: Snapshot = {
+    id: generateId(),
+    title: input.title,
+    author: input.author,
+    createdAt: new Date().toISOString(),
+  };
+  if (isRedisConfigured) {
+    const redis = await getRedis();
+    const expiry = expiryUnixSeconds(meta);
+    await redis.hset(snapshotsKey(sessionId), {
+      [snapshot.id]: JSON.stringify(snapshot),
+    });
+    await redis.set(imageKey(sessionId, snapshot.id), imageDataUrl);
+    await Promise.all([
+      redis.expireat(snapshotsKey(sessionId), expiry),
+      redis.expireat(imageKey(sessionId, snapshot.id), expiry),
+    ]);
+  } else {
+    const list = memory.snapshots.get(sessionId) ?? [];
+    list.push(snapshot);
+    memory.snapshots.set(sessionId, list);
+    memory.images.set(`${sessionId}:${snapshot.id}`, imageDataUrl);
+  }
+  return snapshot;
+}
+
+export async function getSnapshotImage(
+  sessionId: string,
+  snapshotId: string
+): Promise<string | null> {
+  if (isRedisConfigured) {
+    const redis = await getRedis();
+    const value = await redis.get(imageKey(sessionId, snapshotId));
+    return typeof value === "string" ? value : null;
+  }
+  return memory.images.get(`${sessionId}:${snapshotId}`) ?? null;
+}
+
+export async function deleteSnapshot(
+  sessionId: string,
+  snapshotId: string
+): Promise<boolean> {
+  if (isRedisConfigured) {
+    const redis = await getRedis();
+    const removed = await redis.hdel(snapshotsKey(sessionId), snapshotId);
+    await redis.del(imageKey(sessionId, snapshotId));
+    return removed > 0;
+  }
+  const list = memory.snapshots.get(sessionId) ?? [];
+  const next = list.filter((s) => s.id !== snapshotId);
+  memory.snapshots.set(sessionId, next);
+  memory.images.delete(`${sessionId}:${snapshotId}`);
+  return next.length !== list.length;
 }

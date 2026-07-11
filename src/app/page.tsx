@@ -98,6 +98,9 @@ export default function Home() {
             >
               {loading ? "作成中…" : "セッションを作成"}
             </button>
+            <p className="text-center text-xs text-slate-400 dark:text-slate-500">
+              セッション（スナップショット・コメント含む）は作成から7日後に自動削除されます
+            </p>
           </form>
         </section>
 
