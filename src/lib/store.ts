@@ -53,6 +53,16 @@ const REDIS_TOKEN =
 
 const isRedisConfigured = Boolean(REDIS_URL && REDIS_TOKEN);
 
+// Vercel のサーバーレスではインスタンス間でメモリが共有されないため、
+// 本番で Redis 未設定だと「作った直後にセッションが見つからない」になる
+function assertStorageReady(): void {
+  if (process.env.VERCEL && !isRedisConfigured) {
+    throw new Error(
+      "本番では Upstash Redis（KV_REST_API_URL / KV_REST_API_TOKEN）の設定が必要です"
+    );
+  }
+}
+
 // ローカル開発用メモリストア（再起動で消えるが開発用途には十分）
 // dev サーバー（Turbopack）では API ルートとページでモジュールが別インスタンスになるため、
 // globalThis に載せて全体で共有する
@@ -110,6 +120,7 @@ export async function createSession(
   url: string,
   title?: string
 ): Promise<Session> {
+  assertStorageReady();
   const now = new Date();
   const meta: SessionMeta = {
     id: generateId(),
@@ -129,6 +140,7 @@ export async function createSession(
 }
 
 export async function getSession(id: string): Promise<Session | undefined> {
+  assertStorageReady();
   const meta = await getMeta(id);
   if (!meta) return undefined;
 
@@ -156,6 +168,7 @@ export async function getSession(id: string): Promise<Session | undefined> {
 }
 
 export async function deleteSession(id: string): Promise<boolean> {
+  assertStorageReady();
   const meta = await getMeta(id);
   if (!meta) return false;
   if (isRedisConfigured) {
@@ -183,6 +196,7 @@ export async function addComment(
   sessionId: string,
   input: Omit<Comment, "id" | "createdAt">
 ): Promise<Comment | null> {
+  assertStorageReady();
   const meta = await getMeta(sessionId);
   if (!meta) return null;
   const comment: Comment = {
@@ -208,6 +222,7 @@ export async function addSnapshot(
   input: { title: string; author: string },
   imageDataUrl: string
 ): Promise<Snapshot | null> {
+  assertStorageReady();
   const meta = await getMeta(sessionId);
   if (!meta) return null;
   const snapshot: Snapshot = {
@@ -240,6 +255,7 @@ export async function getSnapshotImage(
   sessionId: string,
   snapshotId: string
 ): Promise<string | null> {
+  assertStorageReady();
   if (isRedisConfigured) {
     const redis = await getRedis();
     const value = await redis.get(imageKey(sessionId, snapshotId));
@@ -252,6 +268,7 @@ export async function deleteSnapshot(
   sessionId: string,
   snapshotId: string
 ): Promise<boolean> {
+  assertStorageReady();
   if (isRedisConfigured) {
     const redis = await getRedis();
     const removed = await redis.hdel(snapshotsKey(sessionId), snapshotId);

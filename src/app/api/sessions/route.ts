@@ -14,10 +14,13 @@ export async function POST(request: Request) {
     }
     const session = await createSession(url, title || undefined);
     return NextResponse.json(session);
-  } catch {
+  } catch (err) {
+    const message =
+      err instanceof Error ? err.message : "リクエストの処理に失敗しました";
+    const isConfigError = message.includes("Upstash Redis");
     return NextResponse.json(
-      { error: "リクエストの処理に失敗しました" },
-      { status: 500 }
+      { error: isConfigError ? message : "リクエストの処理に失敗しました" },
+      { status: isConfigError ? 503 : 500 }
     );
   }
 }
